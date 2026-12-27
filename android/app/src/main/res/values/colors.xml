@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="primary">#1F4E79</color>
+    <color name="primary_dark">#15395B</color>
+    <color name="primary_container">#D6E4F0</color>
+    <color name="on_primary_container">#0B2540</color>
+    <color name="secondary">#D84315</color>
+    <color name="accent">#FFB74D</color>
+    <color name="white">#FFFFFF</color>
+    <color name="axis_x">#D62728</color>
+    <color name="axis_y">#2CA02C</color>
+    <color name="axis_z">#1F77B4</color>
+    <color name="text_primary">#212121</color>
+    <color name="text_body">#333333</color>
+    <color name="text_muted">#555555</color>
+    <color name="text_dark">#263238</color>
+    <color name="tab_unselected">#B8CCE0</color>
+    <color name="error_red">#B3261E</color>
+    <color name="ic_launcher_background">#15395B</color>
+    <color name="readout_bg">#F2F4F7</color>
+</resources>

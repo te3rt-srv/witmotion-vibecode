@@ -1,0 +1,100 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">WTVB05 Vibración</string>
+
+    <!-- Pestañas -->
+    <string name="tab_connection">Conexión</string>
+    <string name="tab_measurement">Medición</string>
+    <string name="tab_wave">Onda</string>
+    <string name="tab_spectrum">Espectro</string>
+
+    <!-- Notificación del servicio de medición -->
+    <string name="notif_channel_name">Medición en curso</string>
+    <string name="notif_channel_desc">Notificación mientras se adquieren datos del sensor</string>
+    <string name="notif_title">WTVB05 Vibración</string>
+    <string name="notif_text">Adquiriendo datos del sensor…</string>
+
+    <!-- Conexión -->
+    <string name="title_connection">Conexión</string>
+    <string name="label_device">Dispositivo USB</string>
+    <string name="cd_refresh_devices">Actualizar lista de dispositivos</string>
+    <string name="refresh_symbol">↻</string>
+    <string name="label_baud">Baudios</string>
+    <string name="label_addr">Dirección Modbus (hexadecimal)</string>
+    <string name="addr_hint">0x50</string>
+    <string name="btn_connect">Conectar</string>
+    <string name="btn_disconnect">Desconectar</string>
+    <string name="status_disconnected">Desconectado</string>
+    <string name="simulator_label">Simulador (sin sensor)</string>
+    <string name="error_addr_invalid">Dirección Modbus no válida: usa un valor hexadecimal entre 0x01 y 0x7F (p. ej. 0x50).</string>
+    <string name="error_no_devices">No hay dispositivos disponibles. Pulsa ↻ para actualizar la lista.</string>
+    <string name="help_title">Cómo conectar el sensor</string>
+    <string name="help_connection_text">Conecta el adaptador USB–RS485 (CH340, CP2102, FTDI, PL2303 o CDC-ACM) al teléfono con un cable/adaptador OTG USB-C. El sensor WTVB05-485 va al otro extremo del adaptador.\n\nCableado RS485: rojo = VCC (5–36 V), amarillo = A, verde = B, negro = GND.\n\nValores de fábrica: 9600 baudios y dirección Modbus 0x50.\n\nSi no tienes el sensor a mano, elige «Simulador (sin sensor)» para probar toda la aplicación.</string>
+
+    <!-- Medición -->
+    <string name="title_measurement">Medición</string>
+    <string name="label_mode">Modo</string>
+    <string name="label_sample_rate">Frecuencia de muestreo</string>
+    <string name="label_duration">Tiempo de medición (s)</string>
+    <string name="default_duration">10</string>
+    <string name="label_realtime">Mostrar forma de onda en tiempo real</string>
+    <string name="mode_poll">Consulta continua (Modbus)</string>
+    <string name="mode_fifo">Ráfaga FIFO 1024 muestras (alta frecuencia)</string>
+    <string name="mode_poll_info">Lee AX/AY/AZ por Modbus. La frecuencia real está limitada por los baudios (≈ baudios/190 Hz): con 9600 baud ≈ 50 Hz; con 115200 baud se alcanzan los 200 Hz.</string>
+    <string name="mode_fifo_info">Captura única de 1024 muestras a la frecuencia interna del sensor. Cambia el registro SR (0x29) y lo guarda en la memoria del sensor. El tiempo de medición es 1024/fs.</string>
+    <string name="btn_start">▶ Iniciar</string>
+    <string name="btn_stop">■ Detener</string>
+    <string name="measuring">Midiendo…</string>
+    <string name="error_connect_first">Conecta primero el sensor en la pestaña «Conexión».</string>
+    <string name="error_duration_invalid">Tiempo de medición no válido: introduce un valor entre 0.1 y 3600 s.</string>
+    <string name="title_export">Exportar</string>
+    <string name="btn_export_wave">Forma de onda → CSV</string>
+    <string name="btn_export_spec">Espectro → CSV</string>
+    <string name="export_note">Los archivos CSV se guardan en la ubicación que elijas (normalmente Descargas).</string>
+
+    <!-- Cursores -->
+    <string name="cursor_mode_harmonics">Armónicos</string>
+    <string name="cursor_mode_sidebands">Bandas laterales</string>
+    <string name="cursor_harmonics_count">Armónicos:</string>
+    <string name="cursor_sidebands_count">Bandas por lado:</string>
+    <string name="cursor_fundamental">Fundamental:</string>
+    <string name="cursor_center">Central:</string>
+    <string name="lbl_cursor_mode">Modo:</string>
+    <string name="lbl_spacing">Espaciado:</string>
+    <string name="btn_place">Ubicar</string>
+    <string name="chk_cursors">Cursores</string>
+
+    <!-- Onda -->
+    <string name="chip_pan">Mover</string>
+    <string name="chip_zoom_x">Zoom X</string>
+    <string name="chip_zoom_y">Zoom Y</string>
+    <string name="chip_zoom_xy">Zoom XY</string>
+    <string name="btn_zoom_reset">Zoom por defecto</string>
+    <string name="chk_dc_wave">Quitar DC (centrar en 0)</string>
+    <string name="wave_title_format">Aceleración %1$s (g)</string>
+    <string name="axis_time">Tiempo (s)</string>
+    <string name="cd_plot_wave_x">Gráfico de aceleración X (g)</string>
+    <string name="cd_plot_wave_y">Gráfico de aceleración Y (g)</string>
+    <string name="cd_plot_wave_z">Gráfico de aceleración Z (g)</string>
+
+    <!-- Espectro -->
+    <string name="lbl_window">Ventana:</string>
+    <string name="lbl_scale">Escala:</string>
+    <string name="chk_dc_fft">Quitar DC en el FFT</string>
+    <string name="scale_linear">Amplitud (g)</string>
+    <string name="scale_db">dB (ref. 1 g)</string>
+    <string name="spec_title_amp">Amplitud (g)</string>
+    <string name="spec_title_db">Amplitud (dB re 1 g)</string>
+    <string name="axis_freq">Frecuencia (Hz)</string>
+    <string name="unit_hz">Hz</string>
+    <string name="unit_g">g</string>
+    <string name="unit_db">dB re 1 g</string>
+    <string name="spec_peak_prefix">"Pico dominante → "</string>
+    <string name="spec_peak_value">": %1$.2f Hz (%2$.4f g)"</string>
+    <string name="spec_info_format">"\nfs = %1$.1f Hz, N = %2$d, Δf = %3$.3f Hz"</string>
+    <string name="spec_measuring">Midiendo…</string>
+    <string name="spec_computing">Calculando espectro…</string>
+    <string name="spec_no_data_enough">Sin datos suficientes para el espectro (se necesitan al menos 16 muestras).</string>
+    <string name="spec_no_data">Sin datos. Realiza una medición.</string>
+    <string name="cd_plot_spectrum">Gráfico del espectro de amplitud</string>
+</resources>

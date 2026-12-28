@@ -22,6 +22,9 @@ Modos de adquisición
 import sys
 import time
 import struct
+import json
+import os
+from pathlib import Path
 
 import numpy as np
 import serial
@@ -30,7 +33,7 @@ from serial.tools import list_ports
 from PySide6.QtCore import QObject, QPointF, QRectF, QThread, Qt, Signal, Slot
 from PySide6.QtWidgets import (
     QAbstractSpinBox, QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout,
-    QGroupBox, QHBoxLayout, QLabel, QMainWindow, QMessageBox, QProgressBar,
+    QGroupBox, QHBoxLayout, QLabel, QListWidget, QMainWindow, QMessageBox, QProgressBar,
     QPushButton, QSpinBox, QSplitter, QTabWidget, QToolButton, QVBoxLayout, QWidget,
 )
 
@@ -456,6 +459,103 @@ def compute_spectrum(x, fs, window, remove_dc):
     if n % 2 == 0:
         amp[-1] /= 2.0
     return np.fft.rfftfreq(n, 1.0 / fs), amp
+
+
+# --------------------------------------------------------------------------- #
+# Nuevos análisis de vibración (espectro de velocidad, STFT, persistencia)
+# --------------------------------------------------------------------------- #
+
+def spectrum_to_velocity(f, amp_g, cutoff_hz=0.0, remove_dc=True):
+    """Convierte espectro de aceleración (g) a espectro de velocidad (mm/s).
+
+    Integración digital en frecuencia: V(f) = A(f) / (2·π·f).
+    A(f) se convierte de g a m/s² antes de dividir por ω.
+
+    Parámetros:
+        f: array de frecuencias (Hz).
+        amp_g: array de amplitudes de aceleración (g).
+        cutoff_hz: frecuencia de corte baja (Hz). Bins con f < cutoff_hz se ponen a 0.
+        remove_dc: si True, fuerza f=0 a 0 antes de integrar.
+
+    Devuelve:
+        (f, vel_mm_s): frecuencias y velocidad en mm/s.
+    """
+    f = np.asarray(f, float)
+    amp_g = np.asarray(amp_g, float)
+    vel = np.zeros_like(f, dtype=float)
+
+    amp_ms2 = amp_g * 9.80665          # g → m/s²
+
+    nonzero = f > 0
+    if remove_dc:
+        nonzero = nonzero & (f > 0)
+    if cutoff_hz > 0:
+        nonzero = nonzero & (f >= cutoff_hz)
+
+    if np.any(nonzero):
+        omega = 2.0 * np.pi * f[nonzero]
+        vel[nonzero] = amp_ms2[nonzero] / omega
+
+    vel_mm_s = vel * 1000.0            # m/s → mm/s
+    return f, vel_mm_s
+
+
+def compute_stft(x, fs, nperseg=256, noverlap=128, window='hann'):
+    """Calcula el espectrograma mediante STFT.
+
+    Devuelve:
+        (f, t, magnitude): frecuencias (Hz), tiempos (s), magnitud |Zxx|.
+    """
+    from scipy.signal import stft
+    f, t, Zxx = stft(x, fs=fs, nperseg=nperseg, noverlap=noverlap, window=window)
+    return f, t, np.abs(Zxx)
+
+
+def save_measurement(path, t, data, fs, mode, metadata=None):
+    """Guarda una medición en formato .npz con metadatos.
+
+    data: array (n, 3) con ax, ay, az en g.
+    t: array (n,) con tiempos en s.
+    """
+    if metadata is None:
+        metadata = {}
+    np.savez(path,
+             t=t, data=data, fs=fs, mode=mode,
+             metadata=json.dumps(metadata))
+
+
+def load_measurement(path):
+    """Carga una medición guardada.
+
+    Devuelve:
+        dict con t, data, fs, mode, metadata.
+    """
+    z = np.load(path, allow_pickle=True)
+    metadata = {}
+    if 'metadata' in z:
+        try:
+            metadata = json.loads(str(z['metadata']))
+        except (ValueError, TypeError):
+            metadata = {}
+    return {
+        't': z['t'],
+        'data': z['data'],
+        'fs': float(z['fs']),
+        'mode': str(z['mode']),
+        'metadata': metadata,
+    }
+
+
+def list_measurements(measurements_dir):
+    """Lista los archivos de medición guardados en el directorio.
+
+    Devuelve lista de rutas ordenadas por fecha de modificación (más reciente primero).
+    """
+    d = Path(measurements_dir)
+    if not d.exists():
+        return []
+    files = sorted(d.glob("*.npz"), key=lambda p: p.stat().st_mtime, reverse=True)
+    return [str(p) for p in files]
 
 
 # --------------------------------------------------------------------------- #
@@ -1102,6 +1202,20 @@ class MainWindow(QMainWindow):
         self.spec = None
         self.fail_msg = None
         self._saved_duration = 10.0
+        # -- estado de nuevas herramientas de análisis -- #
+        self.cutoff_hz = 0.0                          # corte baja frecuencia para velocidad (Hz)
+        self.stft_nperseg = 256                       # ventana STFT
+        self.stft_noverlap = 128                      # solapamiento STFT
+        self.stft_window = 'hann'                     # ventana STFT
+        self.avg_n = 1                                # número de promedios de espectro
+        self.avg_count = 0                            # contador actual de promedios
+        self.avg_active = False                       # ¿estamos en modo promedio N?
+        self.avg_spectrum_sum = None                  # acumulador de espectros
+        self.avg_spectrum_count = 0                   # cuántos espectros se han promediado
+        self.measurements_dir = str(Path.home() / "wtvb05_mediciones")  # carpeta de mediciones
+        self.measurement_files = []                   # lista de archivos guardados
+        self.avg_show_velocity = False                # mostrar velocidad en promedio N
+        self.avg_velocity = None                      # espectro de velocidad del promedio
         self._build_ui()
         self.refresh_ports()
         self.on_mode_changed()
@@ -1113,11 +1227,11 @@ class MainWindow(QMainWindow):
         root = QHBoxLayout(central)
 
         left = QWidget()
-        left.setFixedWidth(390)
+        left.setFixedWidth(400)
         lv = QVBoxLayout(left)
         root.addWidget(left)
 
-        # Conexión
+        # --- Conexión ---
         g = QGroupBox("Conexión")
         f = QFormLayout(g)
         self.cb_port = QComboBox()
@@ -1141,10 +1255,12 @@ class MainWindow(QMainWindow):
         self.sp_addr.setValue(0x50)
         f.addRow("Dirección Modbus:", self.sp_addr)
         self.btn_connect = QPushButton("Conectar")
+        self.btn_connect.setProperty("conn_state", "disconnected")
         self.btn_connect.clicked.connect(self.toggle_connection)
         f.addRow(self.btn_connect)
         self.lbl_conn = QLabel("Desconectado")
-        f.addRow(self.lbl_conn)
+        self.lbl_conn.setStyleSheet("color: #888; font-weight: bold;")
+        f.addRow("Estado:", self.lbl_conn)
         self.grp_conn = g
         lv.addWidget(g)
 
@@ -1202,24 +1318,57 @@ class MainWindow(QMainWindow):
         self.chk_dc.setChecked(True)
         self.cb_scale = QComboBox()
         self.cb_scale.addItems(["Amplitud (g)", "dB (ref. 1 g)"])
+        self.sp_cutoff = QDoubleSpinBox()
+        self.sp_cutoff.setRange(0.0, 1000.0)
+        self.sp_cutoff.setDecimals(2)
+        self.sp_cutoff.setSuffix(" Hz")
+        self.sp_cutoff.setValue(0.0)
+        self.sp_cutoff.setToolTip("Frecuencia de corte baja para el espectro de velocidad (mm/s). "
+                                  "Bins por debajo de esta frecuencia se ponen a 0. 0 = sin corte.")
+        self.sp_cutoff.valueChanged.connect(self.on_cutoff_changed)
+        self.chk_dual = QCheckBox("Vista dual: Aceleración + Velocidad en espectro")
+        self.chk_dual.setChecked(False)
+        self.chk_dual.toggled.connect(self.on_dual_view_toggled)
         self.cb_win.currentIndexChanged.connect(self.update_spectrum)
         self.cb_scale.currentIndexChanged.connect(lambda *_: self.update_spectrum(reset=True))
         self.chk_dc.toggled.connect(self.update_spectrum)
         f.addRow(self.chk_dc_wave)
         f.addRow("Ventana:", self.cb_win)
         f.addRow("Escala:", self.cb_scale)
+        f.addRow("Corte velocidad (Hz):", self.sp_cutoff)
         f.addRow(self.chk_dc)
+        f.addRow(self.chk_dual)
         lv.addWidget(g)
 
-        # Exportar
-        g = QGroupBox("Exportar")
+        # --- Archivo ---
+        g = QGroupBox("Archivo")
         v = QVBoxLayout(g)
-        self.btn_exp_wave = QPushButton("Forma de onda → CSV")
-        self.btn_exp_spec = QPushButton("Espectro → CSV")
-        self.btn_exp_wave.clicked.connect(self.export_waveform)
-        self.btn_exp_spec.clicked.connect(self.export_spectrum)
-        v.addWidget(self.btn_exp_wave)
-        v.addWidget(self.btn_exp_spec)
+        self.btn_exp_all = QPushButton("Exportar reporte completo (Carpeta)")
+        self.btn_exp_all.clicked.connect(self.export_all)
+        v.addWidget(self.btn_exp_all)
+        self.btn_save_meas = QPushButton("Guardar medición actual")
+        self.btn_save_meas.clicked.connect(self.save_current_measurement)
+        v.addWidget(self.btn_save_meas)
+        self.lst_meas = QListWidget()
+        self.lst_meas.setFixedHeight(110)
+        self.lst_meas.itemDoubleClicked.connect(self.load_selected_measurement)
+        v.addWidget(self.lst_meas)
+        row = QHBoxLayout()
+        self.btn_refresh_meas = QPushButton("↻")
+        self.btn_refresh_meas.setFixedWidth(32)
+        self.btn_refresh_meas.setToolTip("Actualizar lista de mediciones")
+        self.btn_refresh_meas.clicked.connect(self.refresh_measurements_list)
+        self.btn_load_meas = QPushButton("Cargar seleccionada")
+        self.btn_load_meas.clicked.connect(self.load_selected_measurement)
+        row.addWidget(self.btn_refresh_meas)
+        row.addWidget(self.btn_load_meas)
+        v.addLayout(row)
+        self.lbl_meas_preview = QLabel("")
+        self.lbl_meas_preview.setWordWrap(True)
+        self.lbl_meas_preview.setStyleSheet("color: #555; font-size: 10px;")
+        self.lbl_meas_preview.setMinimumHeight(40)
+        v.addWidget(self.lbl_meas_preview)
+        self.lst_meas.itemSelectionChanged.connect(self.on_meas_selection_changed)
         lv.addWidget(g)
         lv.addStretch(1)
 
@@ -1252,7 +1401,110 @@ class MainWindow(QMainWindow):
         self.lbl_spec = QLabel("Sin datos. Realiza una medición.")
         self.lbl_spec.setTextFormat(Qt.RichText)
         sl.addWidget(self.lbl_spec)
+        # Vista secundaria para velocidad (oculta por defecto)
+        self.spec_vel_view = PlotViewer(x_label="Frecuencia", x_units="Hz",
+                                        y_label="Velocidad", y_units="mm/s", legend=True)
+        for i, n in enumerate("XYZ"):
+            self.spec_vel_view.add_curve(n, AXIS_COLORS[i])
+        self.spec_vel_view.setVisible(False)
+        sl.addWidget(self.spec_vel_view, 1)
         tabs.addTab(spec, "Espectro (FFT)")
+
+        # ── Pestaña: Velocidad (mm/s) ── #
+        vel = QWidget()
+        vl = QVBoxLayout(vel)
+        self.vel_view = PlotViewer(x_label="Frecuencia", x_units="Hz",
+                                   y_label="Velocidad", y_units="mm/s", legend=True)
+        for i, n in enumerate("XYZ"):
+            self.vel_view.add_curve(n, AXIS_COLORS[i])
+        vl.addWidget(self.vel_view, 1)
+        self.lbl_vel = QLabel("Sin datos. Realiza una medición.")
+        self.lbl_vel.setTextFormat(Qt.RichText)
+        vl.addWidget(self.lbl_vel)
+        tabs.addTab(vel, "Velocidad (mm/s)")
+
+        # ── Pestaña: Espectrograma (STFT) ── #
+        stft = QWidget()
+        stl = QVBoxLayout(stft)
+        # Controles STFT
+        sc = QGroupBox("Parámetros STFT")
+        sf = QFormLayout(sc)
+        self.sp_stft_nperseg = QSpinBox()
+        self.sp_stft_nperseg.setRange(64, 4096)
+        self.sp_stft_nperseg.setValue(self.stft_nperseg)
+        self.sp_stft_nperseg.valueChanged.connect(self.on_stft_params_changed)
+        self.sp_stft_noverlap = QSpinBox()
+        self.sp_stft_noverlap.setRange(0, 2048)
+        self.sp_stft_noverlap.setValue(self.stft_noverlap)
+        self.sp_stft_noverlap.valueChanged.connect(self.on_stft_params_changed)
+        self.cb_stft_window = QComboBox()
+        self.cb_stft_window.addItems(["hann", "hamming", "blackman"])
+        self.cb_stft_window.setCurrentText(self.stft_window)
+        self.cb_stft_window.currentTextChanged.connect(self.on_stft_params_changed)
+        sf.addRow("nperseg:", self.sp_stft_nperseg)
+        sf.addRow("noverlap:", self.sp_stft_noverlap)
+        sf.addRow("Ventana:", self.cb_stft_window)
+        stl.addWidget(sc)
+        self.stft_img = pg.ImageItem()
+        self.stft_plot = pg.PlotWidget()
+        self.stft_plot.addItem(self.stft_img)
+        self.stft_plot.setLabel("bottom", "Tiempo", units="s")
+        self.stft_plot.setLabel("left", "Frecuencia", units="Hz")
+        self.stft_plot.showGrid(x=True, y=True, alpha=0.3)
+        stl.addWidget(self.stft_plot, 1)
+        self.lbl_stft = QLabel("Sin datos. Realiza una medición.")
+        self.lbl_stft.setTextFormat(Qt.RichText)
+        stl.addWidget(self.lbl_stft)
+        tabs.addTab(stft, "Espectrograma (STFT)")
+
+        # ── Pestaña: Promedio N ── #
+        avg = QWidget()
+        al = QVBoxLayout(avg)
+        ac = QGroupBox("Promedio de espectros (N mediciones consecutivas)")
+        af = QFormLayout(ac)
+        self.sp_avg_n = QSpinBox()
+        self.sp_avg_n.setRange(1, 100)
+        self.sp_avg_n.setValue(self.avg_n)
+        self.sp_avg_n.valueChanged.connect(self.on_avg_n_changed)
+        self.btn_avg_start = QPushButton("Iniciar promedio N")
+        self.btn_avg_start.clicked.connect(self.start_avg_measurement)
+        self.btn_avg_stop = QPushButton("Detener promedio")
+        self.btn_avg_stop.clicked.connect(self.stop_avg_measurement)
+        self.btn_avg_stop.setEnabled(False)
+        self.lbl_avg_progress = QLabel("Listo")
+        self.chk_avg_vel = QCheckBox("Mostrar velocidad (mm/s) además de aceleración (g)")
+        self.chk_avg_vel.setChecked(False)
+        self.chk_avg_vel.toggled.connect(self.on_avg_show_velocity_changed)
+        self.sp_avg_cutoff = QDoubleSpinBox()
+        self.sp_avg_cutoff.setRange(0.0, 1000.0)
+        self.sp_avg_cutoff.setDecimals(2)
+        self.sp_avg_cutoff.setSuffix(" Hz")
+        self.sp_avg_cutoff.setValue(0.0)
+        self.sp_avg_cutoff.setToolTip("Frecuencia de corte baja para el espectro de velocidad del promedio.")
+        self.sp_avg_cutoff.valueChanged.connect(self.on_avg_cutoff_changed)
+        af.addRow("N mediciones:", self.sp_avg_n)
+        af.addRow(self.btn_avg_start)
+        af.addRow(self.btn_avg_stop)
+        af.addRow("Estado:", self.lbl_avg_progress)
+        af.addRow("Mostrar velocidad:", self.chk_avg_vel)
+        af.addRow("Corte velocidad (Hz):", self.sp_avg_cutoff)
+        al.addWidget(ac)
+        self.avg_view = PlotViewer(x_label="Frecuencia", x_units="Hz",
+                                   y_label="Amplitud", y_units="g", legend=True)
+        for i, n in enumerate("XYZ"):
+            self.avg_view.add_curve(n, AXIS_COLORS[i])
+        al.addWidget(self.avg_view, 1)
+        # Vista secundaria para velocidad del promedio (oculta por defecto)
+        self.avg_vel_view = PlotViewer(x_label="Frecuencia", x_units="Hz",
+                                       y_label="Velocidad", y_units="mm/s", legend=True)
+        for i, n in enumerate("XYZ"):
+            self.avg_vel_view.add_curve(n, AXIS_COLORS[i])
+        self.avg_vel_view.setVisible(False)
+        al.addWidget(self.avg_vel_view, 1)
+        self.lbl_avg = QLabel("Sin promedios calculados.")
+        self.lbl_avg.setTextFormat(Qt.RichText)
+        al.addWidget(self.lbl_avg)
+        tabs.addTab(avg, "Promedio N")
 
         self.set_busy(False)
         self.statusBar().showMessage("Listo. Conecta el sensor para empezar.")
@@ -1273,7 +1525,11 @@ class MainWindow(QMainWindow):
             self.sensor.close()
             self.sensor = None
             self.lbl_conn.setText("Desconectado")
+            self.lbl_conn.setStyleSheet("color: #888; font-weight: bold;")
             self.btn_connect.setText("Conectar")
+            self.btn_connect.setProperty("conn_state", "disconnected")
+            self.btn_connect.style().unpolish(self.btn_connect)
+            self.btn_connect.style().polish(self.btn_connect)
             self.set_busy(False)
             return
         port = self.cb_port.currentData()
@@ -1296,7 +1552,11 @@ class MainWindow(QMainWindow):
         QApplication.restoreOverrideCursor()
         self.sensor = sensor
         self.lbl_conn.setText(f"Conectado – Temperatura: {temp:.1f} °C")
+        self.lbl_conn.setStyleSheet("color: #2e7d32; font-weight: bold;")
         self.btn_connect.setText("Desconectar")
+        self.btn_connect.setProperty("conn_state", "connected")
+        self.btn_connect.style().unpolish(self.btn_connect)
+        self.btn_connect.style().polish(self.btn_connect)
         self.set_busy(False)
         self.statusBar().showMessage("Sensor conectado.")
 
@@ -1344,11 +1604,10 @@ class MainWindow(QMainWindow):
         self.sp_dur.setEnabled(not busy and not fifo)
         self.chk_rt.setEnabled(not busy and not fifo)
         has_data = self.buf.n >= 2
-        self.btn_exp_wave.setEnabled(not busy and has_data)
-        self.btn_exp_spec.setEnabled(not busy and self.spec is not None)
+        self.btn_exp_all.setEnabled(not busy and has_data)
 
     # -- medición ----------------------------------------------------------- #
-    def start_measurement(self):
+    def start_measurement(self, avg_mode=False):
         if self.sensor is None:
             return
         mode = self.cb_mode.currentData()
@@ -1364,13 +1623,18 @@ class MainWindow(QMainWindow):
             duration = FIFO_SAMPLES / fs
         realtime = self.chk_rt.isChecked() and mode == "poll"
 
+        # En modo promedio N no limpiamos vistas ni espectro acumulado entre mediciones
+        # para poder acumular los espectros. Pero sí limpiamos el buffer de datos.
         self.buf.clear()
-        self.spec = None
-        for v in self.wave_views + [self.spec_view]:
-            v.clear()
-        self.lbl_spec.setText("Midiendo…")
+        if not avg_mode:
+            self.spec = None
+            for v in self.wave_views + [self.spec_view, self.vel_view, self.avg_view]:
+                v.clear()
+            self.lbl_spec.setText("Midiendo…")
+            self.lbl_vel.setText("Midiendo…")
+            self.lbl_stft.setText("Midiendo…")
         self.meas = dict(mode=mode, fs=fs, duration=duration)
-        self.live = realtime
+        self.live = realtime and not avg_mode
         self.fail_msg = None
         self.progress.setValue(0)
         if mode == "fifo":
@@ -1389,7 +1653,10 @@ class MainWindow(QMainWindow):
         self.worker.done.connect(self.on_done)
         self.thread.finished.connect(self.worker.deleteLater)
         self.thread.start()
-        if not self.statusBar().currentMessage().startswith("Aviso"):
+        if avg_mode:
+            self.statusBar().showMessage(
+                f"Promedio {self.avg_count + 1} de {self.avg_n}…")
+        elif not self.statusBar().currentMessage().startswith("Aviso"):
             self.statusBar().showMessage("Midiendo…")
 
     def stop_measurement(self):
@@ -1421,6 +1688,34 @@ class MainWindow(QMainWindow):
         self.progress.setValue(1000 if not msg.startswith("Medición detenida") else self.progress.value())
         if self.fail_msg:
             QMessageBox.critical(self, "Error de adquisición", self.fail_msg)
+
+        # ── Modo promedio N ── #
+        if self.avg_active:
+            n = self.buf.n
+            if n >= 2:
+                self._accumulate_avg_spectrum()
+                self.avg_count += 1
+                if self.avg_count < self.avg_n:
+                    self.lbl_avg_progress.setText(
+                        f"Procesando promedio {self.avg_count + 1} de {self.avg_n}…")
+                    self.start_measurement(avg_mode=True)
+                    return
+                else:
+                    self._show_avg_spectrum()
+                    self.lbl_avg_progress.setText(
+                        f"Promedio completado: {self.avg_n} espectros.")
+                    self.avg_active = False
+                    self.btn_avg_start.setEnabled(True)
+                    self.btn_avg_stop.setEnabled(False)
+            else:
+                self.lbl_avg_progress.setText("Promedio interrumpido: sin datos.")
+                self.avg_active = False
+                self.btn_avg_start.setEnabled(True)
+                self.btn_avg_stop.setEnabled(False)
+            self.set_busy(False)
+            return
+
+        # ── Modo normal ── #
         n = self.buf.n
         if n >= 2:
             self.show_final()
@@ -1515,6 +1810,24 @@ class MainWindow(QMainWindow):
         self.lbl_spec.setText(
             "Pico dominante → " + " &nbsp;|&nbsp; ".join(peaks) +
             f"<br>fs = {fs_eff:.1f} Hz, N = {n}, Δf = {fs_eff / n:.3f} Hz")
+        # Actualizar vistas derivadas (velocidad y espectrograma)
+        self.update_velocity_spectrum()
+        self.update_stft()
+        # Vista dual: mostrar velocidad en la pestaña de espectro
+        if self.chk_dual.isChecked():
+            f, amps = self.spec
+            vel = np.zeros_like(amps)
+            for k in range(3):
+                _, vel[:, k] = spectrum_to_velocity(f, amps[:, k],
+                                                    cutoff_hz=self.sp_cutoff.value(),
+                                                    remove_dc=self.chk_dc.isChecked())
+            self.spec_vel_view.set_curve_data(0, f, vel[:, 0])
+            self.spec_vel_view.set_curve_data(1, f, vel[:, 1])
+            self.spec_vel_view.set_curve_data(2, f, vel[:, 2])
+            self.spec_vel_view.reset_view()
+            self.spec_vel_view.setVisible(True)
+        else:
+            self.spec_vel_view.setVisible(False)
         self.set_busy(False)
 
     # -- exportación --------------------------------------------------------- #
@@ -1552,6 +1865,415 @@ class MainWindow(QMainWindow):
         if self.sensor is not None:
             self.sensor.close()
         super().closeEvent(event)
+
+    # -- nuevos métodos de análisis ----------------------------------------- #
+
+    def on_cutoff_changed(self, value):
+        self.cutoff_hz = float(value)
+        if self.spec is not None:
+            self.update_velocity_spectrum()
+
+    def on_stft_params_changed(self):
+        self.stft_nperseg = self.sp_stft_nperseg.value()
+        self.stft_noverlap = self.sp_stft_noverlap.value()
+        self.stft_window = self.cb_stft_window.currentText()
+        if self.buf.n >= 16:
+            self.update_stft()
+
+    def on_avg_n_changed(self, value):
+        self.avg_n = int(value)
+
+    def start_avg_measurement(self):
+        if self.sensor is None:
+            return
+        if self.cb_mode.currentData() != "fifo":
+            QMessageBox.warning(self, "Promedio N",
+                                "El promedio de espectros requiere el modo FIFO.")
+            return
+        self.avg_active = True
+        self.avg_count = 0
+        self.avg_spectrum_sum = None
+        self.avg_spectrum_count = 0
+        self.avg_freqs = None
+        self.btn_avg_start.setEnabled(False)
+        self.btn_avg_stop.setEnabled(True)
+        self.lbl_avg_progress.setText(f"Promedio 1 de {self.avg_n}…")
+        self.start_measurement(avg_mode=True)
+
+    def stop_avg_measurement(self):
+        self.avg_active = False
+        self.btn_avg_start.setEnabled(True)
+        self.btn_avg_stop.setEnabled(False)
+        self.lbl_avg_progress.setText("Promedio detenido por el usuario.")
+        if self.worker is not None:
+            self.worker.stop()
+
+    def _accumulate_avg_spectrum(self):
+        d = self.buf.view
+        if len(d) < 16:
+            return
+        t = d[:, 0]
+        span = t[-1] - t[0]
+        if span <= 0:
+            return
+        n = len(d)
+        fs_eff = (n - 1) / span
+        tu = t[0] + np.arange(n) / fs_eff
+        amps = []
+        for k in range(3):
+            x = np.interp(tu, t, d[:, k + 1])
+            f, a = compute_spectrum(x, fs_eff, self.cb_win.currentText(), self.chk_dc.isChecked())
+            amps.append(a)
+        amps = np.column_stack(amps)  # shape (n_freqs, 3)
+
+        # Interpolar a la malla de frecuencia de referencia (del primer espectro)
+        # para que todos los espectros sean sumables aunque fs_eff varíe ligeramente.
+        if self.avg_spectrum_sum is None:
+            self.avg_spectrum_sum = amps.copy()
+            self.avg_freqs = f.copy()
+        else:
+            amps_interp = np.zeros_like(self.avg_spectrum_sum)
+            for k in range(3):
+                amps_interp[:, k] = np.interp(self.avg_freqs, f, amps[:, k])
+            self.avg_spectrum_sum += amps_interp
+        self.avg_spectrum_count += 1
+
+    def _show_avg_spectrum(self):
+        if self.avg_spectrum_sum is None or self.avg_spectrum_count == 0:
+            return
+        avg_amps = self.avg_spectrum_sum / self.avg_spectrum_count
+        self.lbl_avg.setText(
+            f"Espectro promedio de {self.avg_spectrum_count} mediciones (sin solapamiento).")
+        self.avg_view.set_curve_data(0, self.avg_freqs, avg_amps[:, 0])
+        self.avg_view.set_curve_data(1, self.avg_freqs, avg_amps[:, 1])
+        self.avg_view.set_curve_data(2, self.avg_freqs, avg_amps[:, 2])
+        self.avg_view.reset_view()
+
+        # ── Espectro de velocidad del promedio ── #
+        if self.avg_show_velocity:
+            # avg_amps tiene shape (n_freqs, 3): una columna por eje
+            vel = np.zeros_like(avg_amps)
+            for k in range(3):
+                _, vel[:, k] = spectrum_to_velocity(self.avg_freqs, avg_amps[:, k],
+                                                    cutoff_hz=self.sp_avg_cutoff.value(),
+                                                    remove_dc=self.chk_dc.isChecked())
+            self.avg_vel_view.set_curve_data(0, self.avg_freqs, vel[:, 0])
+            self.avg_vel_view.set_curve_data(1, self.avg_freqs, vel[:, 1])
+            self.avg_vel_view.set_curve_data(2, self.avg_freqs, vel[:, 2])
+            self.avg_vel_view.reset_view()
+            self.avg_vel_view.setVisible(True)
+            # Calcular picos dominantes en velocidad
+            peaks = []
+            for k, name in enumerate("XYZ"):
+                i = 1 + int(np.argmax(vel[1:, k]))
+                peaks.append(f"<span style='color:{AXIS_COLORS[k]}'><b>{name}</b></span>: "
+                             f"{self.avg_freqs[i]:.2f} Hz ({vel[i, k]:.4f} mm/s)")
+            self.lbl_avg.setText(
+                f"Espectro promedio de {self.avg_spectrum_count} mediciones (sin solapamiento).<br>"
+                "Pico dominante (velocidad): " + " &nbsp;|&nbsp; ".join(peaks))
+        else:
+            self.avg_vel_view.setVisible(False)
+            peaks = []
+            for k, name in enumerate("XYZ"):
+                i = 1 + int(np.argmax(avg_amps[1:, k]))
+                peaks.append(f"<span style='color:{AXIS_COLORS[k]}'><b>{name}</b></span>: "
+                             f"{self.avg_freqs[i]:.2f} Hz ({avg_amps[i, k]:.4f} g)")
+            self.lbl_avg.setText(
+                f"Espectro promedio de {self.avg_spectrum_count} mediciones (sin solapamiento).<br>"
+                "Pico dominante (aceleración): " + " &nbsp;|&nbsp; ".join(peaks))
+
+    def on_avg_show_velocity_changed(self, checked):
+        self.avg_show_velocity = bool(checked)
+        if self.avg_spectrum_sum is not None and self.avg_spectrum_count > 0:
+            self._show_avg_spectrum()
+
+    def on_avg_cutoff_changed(self, value):
+        if self.avg_show_velocity and self.avg_spectrum_sum is not None and self.avg_spectrum_count > 0:
+            self._show_avg_spectrum()
+
+    def update_velocity_spectrum(self):
+        """Convierte el espectro de aceleración actual a velocidad (mm/s)."""
+        if self.spec is None:
+            self.lbl_vel.setText("Sin datos. Realiza una medición.")
+            return
+        f, amps = self.spec
+        # amps tiene shape (n_freqs, 3): una columna por eje
+        vel = np.zeros_like(amps)
+        for k in range(3):
+            _, vel[:, k] = spectrum_to_velocity(f, amps[:, k],
+                                                  cutoff_hz=self.cutoff_hz,
+                                                  remove_dc=self.chk_dc.isChecked())
+        self.lbl_vel.setText(
+            f"Espectro de velocidad (corte < {self.cutoff_hz:g} Hz). Unidades: mm/s.")
+        for k in range(3):
+            self.vel_view.set_curve_data(k, f, vel[:, k])
+        self.vel_view.reset_view()
+
+    def update_stft(self):
+        """Calcula y muestra el espectrograma STFT de los datos actuales."""
+        d = self.buf.view
+        if len(d) < 16:
+            self.lbl_stft.setText("Sin datos suficientes para STFT.")
+            return
+        t = d[:, 0]
+        span = t[-1] - t[0]
+        if span <= 0:
+            return
+        n = len(d)
+        fs_eff = (n - 1) / span
+        x = d[:, 3]  # eje Z (az)
+        try:
+            f, tt, Zxx = compute_stft(x, fs_eff,
+                                       nperseg=self.stft_nperseg,
+                                       noverlap=self.stft_noverlap,
+                                       window=self.stft_window)
+        except ValueError as e:
+            self.lbl_stft.setText(f"Error STFT: {e}")
+            return
+        Zxx_db = 20 * np.log10(np.maximum(Zxx, 1e-12))
+        if len(tt) > 1 and len(f) > 1:
+            scale_x = (tt[-1] - tt[0]) / (len(tt) - 1)
+            scale_y = (f[-1] - f[0]) / (len(f) - 1)
+        else:
+            scale_x, scale_y = 1.0, 1.0
+        self.stft_img.setImage(Zxx_db.T,
+                               pos=(tt[0], f[0]),
+                               scale=(scale_x, scale_y))
+        self.stft_plot.setLabel("bottom", "Tiempo", units="s")
+        self.stft_plot.setLabel("left", "Frecuencia", units="Hz")
+        self.lbl_stft.setText(
+            f"STFT: nperseg={self.stft_nperseg}, noverlap={self.stft_noverlap}, "
+            f"ventana={self.stft_window}, fs≈{fs_eff:.1f} Hz")
+
+    def save_current_measurement(self):
+        """Guarda la medición actual en el directorio de mediciones."""
+        if self.buf.n < 2:
+            QMessageBox.warning(self, "Guardar medición",
+                                "No hay datos suficientes para guardar.")
+            return
+        os.makedirs(self.measurements_dir, exist_ok=True)
+        timestamp = time.strftime("%Y%m%d_%H%M%S")
+        mode = self.meas.get("mode", "desconocido")
+        fs = self.meas.get("fs", 0)
+        default_name = f"wtvb05_{mode}_{fs:.0f}Hz_{timestamp}.npz"
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Guardar medición",
+            str(Path(self.measurements_dir) / default_name),
+            "NumPy (*.npz)")
+        if not path:
+            return
+        d = self.buf.view
+        metadata = {
+            "mode": self.meas.get("mode"),
+            "fs": self.meas.get("fs"),
+            "duration": self.meas.get("duration"),
+            "baud": getattr(self.sensor, "baud", None) if self.sensor else None,
+            "address": self.sp_addr.value() if hasattr(self, 'sp_addr') else None,
+            "cutoff_hz": self.cutoff_hz,
+        }
+        try:
+            save_measurement(path, d[:, 0], d[:, 1:], fs, self.meas.get("mode", "?"), metadata)
+            self.refresh_measurements_list()
+            self.statusBar().showMessage(f"Medición guardada: {Path(path).name}")
+        except OSError as e:
+            QMessageBox.critical(self, "Error al guardar", str(e))
+
+    def refresh_measurements_list(self):
+        """Refresca la lista de mediciones guardadas."""
+        self.lst_meas.clear()
+        self.measurement_files = list_measurements(self.measurements_dir)
+        for path in self.measurement_files:
+            self.lst_meas.addItem(Path(path).name)
+
+    def load_selected_measurement(self, item=None):
+        """Carga la medición seleccionada para revisarla."""
+        if item is None:
+            item = self.lst_meas.currentItem()
+        if item is None:
+            return
+        path = None
+        for p in self.measurement_files:
+            if Path(p).name == item.text():
+                path = p
+                break
+        if path is None:
+            return
+        try:
+            m = load_measurement(path)
+        except Exception as e:
+            QMessageBox.critical(self, "Error al cargar", str(e))
+            return
+        t = m['t']
+        data = m['data']
+        n = len(t)
+        buf = np.column_stack([t, data])
+        self.buf.data = np.empty((max(n, 4096), 4))
+        self.buf.data[:n] = buf
+        self.buf.n = n
+        self.meas = dict(mode=m['mode'], fs=m['fs'],
+                         duration=t[-1] - t[0] if n > 1 else 0)
+        self.spec = None
+        self.lbl_spec.setText(f"Medición cargada: {Path(path).name}")
+        self.lbl_vel.setText(f"Medición cargada: {Path(path).name}")
+        self.lbl_stft.setText(f"Medición cargada: {Path(path).name}")
+        self.refresh_waveform()
+        self.update_spectrum(reset=True)
+        self.update_stft()
+        self.statusBar().showMessage(f"Medición cargada: {Path(path).name}")
+
+    def export_velocity(self):
+        """Exporta el espectro de velocidad a CSV."""
+        if self.spec is None:
+            QMessageBox.warning(self, "Exportar velocidad",
+                                "No hay espectro de velocidad para exportar.")
+            return
+        f, amps = self.spec
+        vel = np.zeros_like(amps)
+        for k in range(3):
+            _, vel[:, k] = spectrum_to_velocity(f, amps[:, k],
+                                                  cutoff_hz=self.cutoff_hz,
+                                                  remove_dc=self.chk_dc.isChecked())
+        self._save_csv("Exportar velocidad", "wtvb05_velocidad",
+                       np.column_stack([f, vel]),
+                       "frecuencia_hz,ax_mm_s,ay_mm_s,az_mm_s")
+
+    def export_stft(self):
+        """Exporta el espectrograma STFT a NPZ."""
+        d = self.buf.view
+        if len(d) < 16:
+            QMessageBox.warning(self, "Exportar espectrograma",
+                                "No hay datos suficientes para exportar STFT.")
+            return
+        t = d[:, 0]
+        span = t[-1] - t[0]
+        if span <= 0:
+            return
+        n = len(d)
+        fs_eff = (n - 1) / span
+        x = d[:, 3]
+        try:
+            f, tt, Zxx = compute_stft(x, fs_eff,
+                                       nperseg=self.stft_nperseg,
+                                       noverlap=self.stft_noverlap,
+                                       window=self.stft_window)
+        except ValueError as e:
+            QMessageBox.critical(self, "Error STFT", str(e))
+            return
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Exportar espectrograma",
+            str(Path(self.measurements_dir) / f"wtvb05_stft_{time.strftime('%Y%m%d_%H%M%S')}.npz"),
+            "NumPy (*.npz)")
+        if not path:
+            return
+        try:
+            np.savez(path, f=f, t=tt, Zxx=Zxx, fs=fs_eff)
+            self.statusBar().showMessage(f"Espectrograma guardado: {Path(path).name}")
+        except OSError as e:
+            QMessageBox.critical(self, "Error al guardar", str(e))
+
+    # -- nuevos métodos de UX --------------------------------------------- #
+
+    def on_dual_view_toggled(self, checked):
+        """Mostrar/ocultar la vista de velocidad en la pestaña de espectro."""
+        if self.spec is not None:
+            self.update_spectrum(reset=True)
+
+    def on_meas_selection_changed(self):
+        """Mostrar vista previa de metadatos al seleccionar una medición guardada."""
+        item = self.lst_meas.currentItem()
+        if item is None:
+            self.lbl_meas_preview.setText("")
+            return
+        for path in self.measurement_files:
+            if Path(path).name == item.text():
+                try:
+                    m = load_measurement(path)
+                    n = len(m['t'])
+                    span = m['t'][-1] - m['t'][0] if n > 1 else 0
+                    fs = m['fs']
+                    md = m.get('metadata', {}) or {}
+                    preview = (f"Archivo: {Path(path).name}<br>"
+                               f"Modo: {m['mode']} | fs: {fs:.1f} Hz | "
+                               f"Muestras: {n} | Duración: {span:.2f} s<br>"
+                               f"Baudios: {md.get('baud', '—')} | "
+                               f"Dir. Modbus: 0x{md.get('address', 0):X}" if md.get('address') else "Dir. Modbus: —")
+                    self.lbl_meas_preview.setText(preview)
+                except Exception:
+                    self.lbl_meas_preview.setText(f"Archivo: {Path(path).name}")
+                return
+
+    def export_all(self):
+        """Exporta un reporte completo: CSV de onda, espectro, velocidad, NPZ de STFT, y metadatos JSON."""
+        if self.buf.n < 2:
+            QMessageBox.warning(self, "Exportar reporte",
+                                "No hay datos suficientes para exportar.")
+            return
+        folder = QFileDialog.getExistingDirectory(
+            self, "Seleccionar carpeta para el reporte",
+            str(self.measurements_dir))
+        if not folder:
+            return
+        import shutil
+        timestamp = time.strftime("%Y%m%d_%H%M%S")
+        report_dir = Path(folder) / f"wtvb05_reporte_{timestamp}"
+        report_dir.mkdir(parents=True, exist_ok=True)
+
+        try:
+            # Forma de onda → CSV
+            d = self.waveform_data()
+            np.savetxt(report_dir / "forma_de_onda.csv", d, delimiter=",",
+                       header="tiempo_s,ax_g,ay_g,az_g", comments="", fmt="%.6f")
+
+            # Espectro → CSV
+            if self.spec is not None:
+                f, amps = self.spec
+                np.savetxt(report_dir / "espectro.csv", np.column_stack([f, amps]),
+                           delimiter=",", header="frecuencia_hz,ax_g,ay_g,az_g",
+                           comments="", fmt="%.6f")
+
+                # Velocidad → CSV
+                vel = np.zeros_like(amps)
+                for k in range(3):
+                    _, vel[:, k] = spectrum_to_velocity(f, amps[:, k],
+                                                        cutoff_hz=self.sp_cutoff.value(),
+                                                        remove_dc=self.chk_dc.isChecked())
+                np.savetxt(report_dir / "velocidad.csv", np.column_stack([f, vel]),
+                           delimiter=",", header="frecuencia_hz,ax_mm_s,ay_mm_s,az_mm_s",
+                           comments="", fmt="%.6f")
+
+            # Espectrograma → NPZ
+            t = d[:, 0]
+            span_t = t[-1] - t[0]
+            if span_t > 0:
+                n = len(t)
+                fs_eff = (n - 1) / span_t
+                x = d[:, 3]
+                f_stft, t_stft, Zxx = compute_stft(x, fs_eff,
+                                                   nperseg=self.stft_nperseg,
+                                                   noverlap=self.stft_noverlap,
+                                                   window=self.stft_window)
+                np.savez(report_dir / "espectrograma.npz", f=f_stft, t=t_stft, Zxx=Zxx, fs=fs_eff)
+
+            # Metadatos JSON
+            metadata = {
+                "timestamp": timestamp,
+                "mode": self.meas.get("mode"),
+                "fs": self.meas.get("fs"),
+                "duration": self.meas.get("duration"),
+                "baud": getattr(self.sensor, "baud", None) if self.sensor else None,
+                "address": self.sp_addr.value() if hasattr(self, 'sp_addr') else None,
+                "cutoff_hz": self.sp_cutoff.value(),
+                "n_samples": self.buf.n,
+            }
+            import json as _json
+            with open(report_dir / "metadata.json", "w", encoding="utf-8") as fh:
+                _json.dump(metadata, fh, indent=2, ensure_ascii=False)
+
+            self.statusBar().showMessage(f"Reporte exportado: {report_dir.name}")
+            QMessageBox.information(self, "Exportar reporte",
+                                    f"Reporte guardado en:\n{report_dir}")
+        except OSError as e:
+            QMessageBox.critical(self, "Error al exportar", str(e))
 
 
 def main():
